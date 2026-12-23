@@ -29,7 +29,8 @@ from .base import (
 
 _LOGGER = logging.getLogger(__name__)
 
-BASE_URL = "https://lk.avtodor-tr.ru"
+BASE_HOST = "lk.avtodor-tr.ru"
+BASE_URL = f"https://{BASE_HOST}"
 START_URL = f"{BASE_URL}/"
 EXTENDED_URL = f"{BASE_URL}/api/client/extended"
 PAYMENT_LINK_URL = f"{BASE_URL}/api/internal/payment_link"
@@ -76,16 +77,22 @@ class AvtodorClient(TransponderClient):
         # 1. Reach the Keycloak login page via the redirect chain.
         try:
             async with self._session.get(START_URL, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    raise TransponderConnectionError(
+                        f"Unexpected status {resp.status} opening Автодор login"
+                    )
                 page = await resp.text()
-                landed = str(resp.url)
-        except aiohttp.ClientError as err:
+                landed_host = resp.url.host
+        except (aiohttp.ClientError, TimeoutError) as err:
             raise TransponderConnectionError(
                 f"Cannot reach Автодор cabinet: {err}"
             ) from err
 
         # Already authenticated? Then there is no login form.
-        if AUTH_HOST not in landed:
+        if landed_host == BASE_HOST:
             return
+        if landed_host != AUTH_HOST:
+            raise TransponderConnectionError("Unexpected Автодор login destination")
 
         action = self._parse_login_action(page)
         if action is None:
@@ -102,14 +109,20 @@ class AvtodorClient(TransponderClient):
                 },
                 allow_redirects=True,
             ) as resp:
-                final_url = str(resp.url)
+                if resp.status != 200:
+                    raise TransponderConnectionError(
+                        f"Unexpected status {resp.status} submitting Автодор login"
+                    )
+                final_host = resp.url.host
                 result_page = await resp.text()
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, TimeoutError) as err:
             raise TransponderConnectionError(f"Автодор login failed: {err}") from err
 
-        # Redirected off the auth host → login succeeded.
-        if AUTH_HOST not in final_url:
+        # Returned to the cabinet; the subsequent API request verifies login.
+        if final_host == BASE_HOST:
             return
+        if final_host != AUTH_HOST:
+            raise TransponderConnectionError("Unexpected Автодор login destination")
 
         # Still on the auth host: distinguish a rejected password from a
         # transient re-render. Only a page that actually shows a credential
@@ -122,20 +135,28 @@ class AvtodorClient(TransponderClient):
         )
 
     async def _async_fetch_extended(self) -> dict:
-        async with self._session.get(EXTENDED_URL, allow_redirects=False) as resp:
-            if resp.status in (301, 302, 303, 401, 403):
-                raise TransponderAuthError("Session expired")
-            if resp.status != 200:
-                raise TransponderConnectionError(
-                    f"Unexpected status {resp.status} from client/extended"
-                )
-            return await resp.json(content_type=None)
+        try:
+            async with self._session.get(EXTENDED_URL, allow_redirects=False) as resp:
+                if resp.status in (301, 302, 303, 307, 308, 401, 403):
+                    raise TransponderAuthError(f"Session expired (HTTP {resp.status})")
+                if resp.status != 200:
+                    raise TransponderConnectionError(
+                        f"Unexpected status {resp.status} from client/extended"
+                    )
+                return await resp.json(content_type=None)
+        except (aiohttp.ClientError, ValueError, TimeoutError) as err:
+            raise TransponderConnectionError(
+                "Автодор client/extended request failed"
+            ) from err
 
     async def async_get_accounts(self) -> list[Account]:
         try:
             data = await self._async_fetch_extended()
         except TransponderAuthError:
             # Session expired: log in again, then retry the fetch once.
+            # The session is dedicated to this account. Discard its stale
+            # cookies so the cabinet starts a new authentication flow.
+            self._session.cookie_jar.clear()
             await self.async_login()
             try:
                 data = await self._async_fetch_extended()
@@ -147,8 +168,6 @@ class AvtodorClient(TransponderClient):
                 raise TransponderConnectionError(
                     f"Автодор session not accepted after re-login: {err}"
                 ) from err
-        except aiohttp.ClientError as err:
-            raise TransponderConnectionError(str(err)) from err
 
         status_map = await self._async_status_map()
         accounts = self._build_accounts(data, status_map)
